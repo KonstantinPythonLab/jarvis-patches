@@ -1,0 +1,39 @@
+name: Retire closed request issues
+
+# A mirrored request issue only stops coming back when it carries `request-retired`: the sync
+# treats a closed issue as history and opens a fresh one for any board request it still lists as
+# open. `ai_patch.py close` adds the label itself, but a hand-closed or bulk-closed issue used to
+# leave the request unretired, and the next sync duplicated it (703 such pairs by 2026-12-03).
+# This adds the label to every closed request issue that lacks it.
+
+on:
+  issues:
+    types: [closed]
+
+permissions:
+  issues: write
+
+concurrency:
+  group: requests-retire-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  retire:
+    name: Retire closed request
+    if: contains(github.event.issue.labels.*.name, 'request-feed') && !contains(github.event.issue.labels.*.name, 'request-retired')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Add request-retired
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          # The label may not exist yet on a fresh repository; --force makes this idempotent.
+          gh label create request-retired --color 6E7781 \
+            --description "Closed on purpose: the sync will not mirror this request again" \
+            --force >/dev/null
+          gh issue edit "$NUMBER" --add-label request-retired
+          echo "Retired the request mirrored by #${NUMBER}"

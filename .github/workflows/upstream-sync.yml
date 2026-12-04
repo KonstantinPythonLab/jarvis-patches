@@ -1,0 +1,137 @@
+name: Sync upstream template
+
+# Merges MorpheApp/morphe-patches-template `main` into `dev` once a week.
+#
+# This repository was copied from the template without its git history, so the two
+# histories had to be joined once (see the "chore: sync the upstream template" merge).
+# After that merge base exists, every run is an ordinary merge: upstream changes that do
+# not touch our customized files apply cleanly, are compiled, and only then pushed to
+# `dev`.
+#
+# `main` is the release branch and receives these changes when `dev` is merged into it
+# for a stable release, so this workflow only updates `dev`.
+
+on:
+  schedule:
+    # Mondays, 04:23 UTC, off the top of the hour like the other schedules here.
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      verify:
+        description: "Run the compile check even when dev is already up to date"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  # settings.gradle.kts resolves the Morphe plugin from GitHub Packages.
+  packages: read
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Merge upstream main into dev
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout dev
+        uses: actions/checkout@v7
+        with:
+          ref: dev
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Merge upstream main
+        id: sync
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/MorpheApp/morphe-patches-template.git
+          git fetch --no-tags upstream main
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "dev already contains upstream/main."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! git merge-base HEAD upstream/main >/dev/null; then
+            echo "::error::dev and upstream/main have no common history. The one-time join merge is missing."
+            exit 1
+          fi
+
+          if ! git merge --no-edit upstream/main; then
+            # Files we always own, even if upstream edits them. The rest need a human.
+            safe_ours=(
+              README.md
+              package.json
+              package-lock.json
+              build.gradle.kts
+              gradle.properties
+              .gitattributes
+              patches-bundle.json
+              patches-list.json
+              .github/ISSUE_TEMPLATE/bug_report.yml
+              .github/ISSUE_TEMPLATE/feature_request.yml
+              patches/src/main/kotlin/app/template/patches/shared/Constants.kt
+            )
+            needs_manual=false
+            while IFS= read -r path; do
+              keep=false
+              for safe in "${safe_ours[@]}"; do
+                if [ "$path" = "$safe" ]; then
+                  keep=true
+                  break
+                fi
+              done
+              if [ "$keep" = false ]; then
+                echo "::error file=$path::Upstream changed this file and our version differs; resolve the merge by hand."
+                needs_manual=true
+              fi
+            done < <(git diff --name-only --diff-filter=U)
+
+            if [ "$needs_manual" = true ]; then
+              git merge --abort
+              echo "::error::Upstream sync stopped to avoid discarding local changes. Merge upstream/main into dev locally, resolve, and push."
+              exit 1
+            fi
+
+            while IFS= read -r path; do
+              git checkout --ours -- "$path"
+            done < <(git diff --name-only --diff-filter=U)
+            git add -A
+            git commit --no-edit
+          fi
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      # An upstream patcher/plugin bump can break the patch sources. Never push a merge
+      # to dev until the bundle builds.
+      - name: Verify patches compile
+        if: ${{ steps.sync.outputs.changed == 'true' || inputs.verify }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./gradlew :patches:buildAndroid --no-daemon
+
+      - name: Push dev
+        if: ${{ steps.sync.outputs.changed == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          git push origin HEAD:dev
