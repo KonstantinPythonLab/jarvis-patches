@@ -1,0 +1,1708 @@
+name: AI patch agent
+
+on:
+  issues:
+    types: [opened]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: Issue number to process
+        required: true
+        type: number
+      approved:
+        description: "Count this dispatch as the approval a community request needs"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ai-patch
+  cancel-in-progress: false
+
+jobs:
+  # Cheap pre-flight: a synced community request is inert until a maintainer comments
+  # `approve`, and the queued run is held while DeepSeek bills peak rates. Both decisions
+  # are made before toolchain setup, so a skipped request costs seconds, not a full job.
+  gate:
+    name: Check approval
+    if: vars.AI_PATCH_ENABLED != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      # The gate records an approval URL in the issue body; the agent job stays read-only.
+      issues: write
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    env:
+      ISSUE_NUMBER: ${{ github.event.issue.number || github.event.inputs.issue_number }}
+    steps:
+      - name: Checkout dev
+        uses: actions/checkout@v7
+        with:
+          ref: dev
+          persist-credentials: false
+
+      - name: Check approval and the DeepSeek billing window
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEEPSEEK_PEAK_HOURS: ${{ vars.DEEPSEEK_PEAK_HOURS }}
+          DEEPSEEK_CN_HOLIDAYS: ${{ vars.DEEPSEEK_CN_HOLIDAYS }}
+          DEEPSEEK_MIN_RUNWAY_MINUTES: ${{ vars.DEEPSEEK_MIN_RUNWAY_MINUTES }}
+        run: python3 .github/scripts/ai_patch.py gate
+
+  lock:
+    name: Lock issue
+    needs: gate
+    if: vars.AI_PATCH_ENABLED != 'false' && needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    outputs:
+      locked: ${{ steps.lock.outputs.locked }}
+    env:
+      ISSUE_NUMBER: ${{ github.event.issue.number || github.event.inputs.issue_number }}
+    steps:
+      - name: Lock issue while CI runs
+        id: lock
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ISSUE_NUMBER:-}" ]; then
+            echo "::warning::No issue number; skipping issue lock"
+            exit 0
+          fi
+
+          ISSUE=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${ISSUE_NUMBER}")
+          if jq -e '.pull_request != null' <<< "$ISSUE" >/dev/null; then
+            echo "Not an issue; skipping lock"
+            exit 0
+          fi
+          if [ "$(jq -r '.state' <<< "$ISSUE")" != "open" ]; then
+            echo "Issue is not open; skipping lock"
+            exit 0
+          fi
+          if [ "$(jq -r '.locked' <<< "$ISSUE")" = "true" ]; then
+            echo "Issue is already locked; leaving it unchanged"
+            exit 0
+          fi
+          if ! jq -e '(.labels[]?.name == "ai-patch") or (.title | startswith("patch: ")) or ((.body // "") | (contains("### App file download URL") or contains("### Direct app file download URL")))' <<< "$ISSUE" >/dev/null; then
+            echo "Not a patch request; skipping lock"
+            exit 0
+          fi
+
+          if gh issue lock "$ISSUE_NUMBER" --reason "resolved"; then
+            echo "locked=true" >> "$GITHUB_OUTPUT"
+            gh issue comment "$ISSUE_NUMBER" \
+              --body "🔒 **CI is running for this issue.** Comments are locked until the run finishes so new comments don't interrupt it. The bot will unlock the issue automatically.
+
+          <!-- ai-patch-lock -->" \
+              || echo "::warning::Could not post the lock comment"
+          else
+            echo "::warning::Could not lock issue #${ISSUE_NUMBER}; continuing without a lock"
+          fi
+
+  agent:
+    name: Generate patch
+    needs: [gate, lock]
+    if: vars.AI_PATCH_ENABLED != 'false' && needs.gate.outputs.run == 'true'
+    outputs:
+      mode: ${{ steps.prepare.outputs.mode }}
+    runs-on: ubuntu-latest
+    # 360 is the hard cap for a GitHub-hosted job, so the budget is: ~2 min of setup plus
+    # 300 min of agent plus 55 min of repair plus the packaging tail.
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      issues: read
+      packages: read
+    env:
+      ISSUE_NUMBER: ${{ github.event.issue.number || github.event.inputs.issue_number }}
+    steps:
+      - name: Checkout dev
+        uses: actions/checkout@v7
+        with:
+          ref: dev
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Record base commit
+        run: git rev-parse HEAD > "${RUNNER_TEMP}/base-commit"
+
+      # Pin the helper before the agent can modify the working tree. The agent may only touch
+      # patch sources, but validation must never execute a script the agent could have edited.
+      - name: Pin helper script
+        run: cp .github/scripts/ai_patch.py "${RUNNER_TEMP}/ai_patch.py"
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # Cache the Gradle wrapper, dependencies and local build cache. The action only writes
+      # on the default branch by default; this workflow runs on dev, so opt dev in as well.
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: ${{ github.ref_name != 'dev' && github.ref_name != 'main' }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "lts/*"
+
+      # Pin one Python for the whole job. The image default (3.14) has no wheels for the
+      # Pillow/lxml versions the analysis tools pull in, so pip compiles them from source
+      # and fails without the jpeg headers. 3.12 has wheels for both.
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # Preparation only parses the issue and provides the URL/paths when the issue has
+      # them. The agent finds a missing URL, resolves landing pages, downloads, validates
+      # the size/type, and extracts the base APK.
+      - name: Prepare issue and APK
+        id: prepare
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AGENT_BRIEF: ${{ secrets.AGENT_BRIEF }}
+        run: python3 "${RUNNER_TEMP}/ai_patch.py" prepare
+
+      # GitHub has no subtree-download endpoint and the repository tarball is several GB.
+      # A tree:0 partial clone fetches refs only (sub-second) and then one pack for the
+      # requested directories, which is the only fast way to get examplepatches alone.
+      # The full examplepatches tree is ~390 MB across 20k+ files and stalls a checkout, so
+      # fetch a small sample of complete, source-rich repos plus the app dirs this issue needs.
+      # The archive has ~700 owners (285k files): a fixed sample contained zero files for every
+      # app requested so far, so the fixed owners alone are only a general API reference.
+      - name: Download reference example patches
+        if: steps.prepare.outputs.mode == 'run'
+        timeout-minutes: 8
+        env:
+          REF_REPO: https://github.com/rushiforai/morphe-archive.git
+          REF_SUBDIR: examplepatches
+          REF_OWNERS: 0xtalos Adiker AmpleReVanced
+          APP_NAME: ${{ steps.prepare.outputs.app_name }}
+          PACKAGE_NAME: ${{ steps.prepare.outputs.package_name }}
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          REPO_DIR="${RUNNER_TEMP}/morphe-archive"
+          MATCHES="${RUNNER_TEMP}/reference-paths.txt"
+          : > "$MATCHES"
+          rm -rf "${REPO_DIR}"
+
+          patterns=()
+          for owner in ${REF_OWNERS}; do
+            patterns+=("${REF_SUBDIR}/${owner}/*")
+          done
+
+          # Keyword matcher for the app in this issue: the package's distinctive segments and
+          # the app name. Generic words are dropped so a keyword cannot select half the archive.
+          keywords=$(
+            printf '%s\n%s\n' "${PACKAGE_NAME:-}" "${APP_NAME:-}" \
+              | tr '[:upper:]' '[:lower:]' \
+              | tr -cs 'a-z0-9' '\n' \
+              | awk 'length($0) >= 4' \
+              | grep -vxE 'com|org|net|android|app|apps|apk|patch|patches|free|plus|premium|unlock|pro' \
+              | sort -u | paste -sd'|' - || true
+          )
+
+          if timeout 60 git clone --depth 1 --filter=tree:0 --sparse --no-checkout \
+              "${REF_REPO}" "${REPO_DIR}"; then
+            # Listing the tree fetches tree objects only, no file contents: cheap enough to
+            # select the few directories that mention this app before checking anything out.
+            if [ -n "$keywords" ] \
+               && timeout 120 git -C "${REPO_DIR}" ls-tree -r --name-only HEAD "${REF_SUBDIR}/" \
+                    > "${RUNNER_TEMP}/reference-tree.txt" 2>/dev/null; then
+              # A whole path component, not a substring: `proton` must not match ProtoNode.java
+              # and `monet` must not match MonetizationPatch.kt.
+              grep -iE "$keywords" "${RUNNER_TEMP}/reference-tree.txt" \
+                | awk -F/ -v kw="^($keywords)$" '
+                    { n = split($0, part, "/")
+                      for (i = 1; i <= n; i++)
+                        if (tolower(part[i]) ~ kw) { print; next } }' \
+                | xargs -r -n 1 dirname | sort -u | head -n 40 > "$MATCHES" || true
+            fi
+            while read -r hit; do
+              [ -n "$hit" ] && patterns+=("${hit}/*")
+            done < "$MATCHES"
+
+            if timeout 180 git -C "${REPO_DIR}" sparse-checkout set --no-cone "${patterns[@]}" \
+               && timeout 180 git -C "${REPO_DIR}" checkout; then
+              # Drop git metadata: this is read-only reference material, not a repository.
+              rm -rf "${REPO_DIR}/.git"
+              echo "EXAMPLE_PATCHES_DIR=${REPO_DIR}/${REF_SUBDIR}" >> "$GITHUB_ENV"
+              echo "REFERENCE_MATCHES=${MATCHES}" >> "$GITHUB_ENV"
+              echo "Reference patches: $(find "${REPO_DIR}/${REF_SUBDIR}" -type f | wc -l) files"
+              echo "App-matching reference dirs for '${APP_NAME}': $(wc -l < "$MATCHES")"
+            else
+              rm -rf "${REPO_DIR}"
+              echo "::warning::Could not download reference patches; continuing without them"
+            fi
+          else
+            rm -rf "${REPO_DIR}"
+            echo "::warning::Could not download reference patches; continuing without them"
+          fi
+
+      - name: Install analysis packages (apt)
+        if: steps.prepare.outputs.mode == 'run'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            ca-certificates curl git jq unzip zip wget ripgrep \
+            cmake ninja-build build-essential pkg-config \
+            libicu-dev libcapstone-dev libxml2-dev libxslt1-dev \
+            libjpeg-dev zlib1g-dev \
+            python3-dev python3-venv >/dev/null
+
+      - name: Install decompilers and native tools
+        if: steps.prepare.outputs.mode == 'run'
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          APKTOOL_VERSION=2.11.1
+          curl -fsSL -o "${RUNNER_TEMP}/apktool.jar" \
+            "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar"
+          sudo mkdir -p /opt/apktool
+          sudo mv "${RUNNER_TEMP}/apktool.jar" /opt/apktool/apktool.jar
+          printf '#!/bin/sh\nexec java -jar /opt/apktool/apktool.jar "$@"\n' | sudo tee /usr/local/bin/apktool >/dev/null
+          sudo chmod +x /usr/local/bin/apktool
+
+          JADX_VERSION=1.5.1
+          curl -fsSL -o "${RUNNER_TEMP}/jadx.zip" \
+            "https://github.com/skylot/jadx/releases/download/v${JADX_VERSION}/jadx-${JADX_VERSION}.zip"
+          sudo rm -rf /opt/jadx
+          sudo mkdir -p /opt/jadx
+          sudo unzip -q -o "${RUNNER_TEMP}/jadx.zip" -d /opt/jadx
+          sudo chmod +x /opt/jadx/bin/jadx
+          sudo ln -sf /opt/jadx/bin/jadx /usr/local/bin/jadx
+
+          DEX2JAR_VERSION=2.4
+          DEX2JAR_HOME="/opt/dex-tools-v${DEX2JAR_VERSION}"
+          sudo rm -rf "${DEX2JAR_HOME}"
+          curl -fsSL -o "${RUNNER_TEMP}/dex2jar.zip" \
+            "https://github.com/pxb1988/dex2jar/releases/download/v${DEX2JAR_VERSION}/dex-tools-v${DEX2JAR_VERSION}.zip"
+          sudo unzip -q -o "${RUNNER_TEMP}/dex2jar.zip" -d /opt
+          sudo chmod +x "${DEX2JAR_HOME}"/*.sh
+          sudo ln -sf "${DEX2JAR_HOME}/d2j-baksmali.sh" /usr/local/bin/baksmali
+          sudo ln -sf "${DEX2JAR_HOME}/d2j-smali.sh" /usr/local/bin/smali
+          sudo ln -sf "${DEX2JAR_HOME}/d2j-dex2jar.sh" /usr/local/bin/dex2jar
+          sudo ln -sf "${DEX2JAR_HOME}/d2j-jar2dex.sh" /usr/local/bin/jar2dex
+          echo "DEX2JAR_HOME=${DEX2JAR_HOME}" >> "$GITHUB_ENV"
+
+          # Ghidra is large and optional: a failed download must not block the patch run.
+          GHIDRA_VERSION=11.3.2
+          GHIDRA_DATE=20250415
+          GHIDRA_HOME="/opt/ghidra_${GHIDRA_VERSION}_PUBLIC"
+          if [ ! -x "${GHIDRA_HOME}/ghidraRun" ]; then
+            if curl -fsSL -o "${RUNNER_TEMP}/ghidra.zip" \
+                "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_${GHIDRA_VERSION}_build/ghidra_${GHIDRA_VERSION}_PUBLIC_${GHIDRA_DATE}.zip"; then
+              sudo unzip -q -o "${RUNNER_TEMP}/ghidra.zip" -d /opt
+              rm -f "${RUNNER_TEMP}/ghidra.zip"
+            else
+              echo "::warning::Ghidra download failed; continuing without it"
+            fi
+          fi
+          if [ -x "${GHIDRA_HOME}/ghidraRun" ]; then
+            sudo ln -sf "${GHIDRA_HOME}/ghidraRun" /usr/local/bin/ghidra
+            sudo ln -sf "${GHIDRA_HOME}/support/analyzeHeadless" /usr/local/bin/ghidra-headless
+            echo "GHIDRA_HOME=${GHIDRA_HOME}" >> "$GITHUB_ENV"
+          fi
+
+          # Blutter is cloned only; it builds on first use when a Flutter app needs it.
+          BLUTTER_HOME="${RUNNER_TEMP}/blutter"
+          if [ ! -d "${BLUTTER_HOME}/.git" ]; then
+            if timeout 120 git clone --depth 1 https://github.com/worawit/blutter.git "${BLUTTER_HOME}"; then
+              :
+            else
+              echo "::warning::blutter clone failed; continuing without it"
+              rm -rf "${BLUTTER_HOME}"
+            fi
+          fi
+          if [ -d "${BLUTTER_HOME}" ]; then
+            echo "BLUTTER_HOME=${BLUTTER_HOME}" >> "$GITHUB_ENV"
+          fi
+
+          # Morphe CLI is best effort: without it runtime verification is skipped. If it is present
+          # but cannot apply the built patch, verification fails and publishing is blocked.
+          ASSET=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/MorpheApp/morphe-desktop/releases/latest" \
+            | jq -r '[.assets[] | select(.name | test("-all\\.jar$")) | .browser_download_url][0] // empty' || true)
+          if [ -n "${ASSET}" ]; then
+            curl -fsSL -o "${RUNNER_TEMP}/morphe-cli.jar" "${ASSET}" || rm -f "${RUNNER_TEMP}/morphe-cli.jar"
+          fi
+          if [ ! -s "${RUNNER_TEMP}/morphe-cli.jar" ]; then
+            echo "::warning::Morphe CLI could not be downloaded; runtime verification will be skipped"
+          fi
+
+      - name: Install Python analysis tools
+        if: steps.prepare.outputs.mode == 'run'
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          VENV="${RUNNER_TEMP}/venv"
+          python3 -m venv "${VENV}"
+
+          # Guard the interpreter. apknife pins lxml==5.3.1, which ships no cp314 wheel, so a
+          # venv on the image default (3.14) falls back to a source build and dies on libxml2 -
+          # that is exactly how run 44986227483 lost apknife, droidlysis and hbctool.
+          "${VENV}/bin/python" - <<'PY'
+          import sys
+
+          if sys.version_info[:2] != (3, 12):
+              raise SystemExit(
+                  f"venv python is {sys.version.split()[0]}, expected 3.12: lxml 5.3.1 has "
+                  "no wheel for it and its source build fails without matching headers"
+              )
+          print(f"venv python {sys.version.split()[0]}")
+          PY
+
+          "${VENV}/bin/pip" install --upgrade pip >/dev/null
+
+          # Pillow and lxml are hard requirements: the analysis tools import them, and the
+          # agent needs Pillow to read the app icon colour. Install the exact versions apknife
+          # pins, wheels only, so pip never falls back to a source build on the runner. Both
+          # pins ship cp312 manylinux wheels; their source builds fail against the runner GCC
+          # (run 44964583951: "Failed building wheel for lxml" / "for Pillow").
+          "${VENV}/bin/pip" install --no-cache-dir --only-binary=:all: \
+            "lxml==5.3.1" "Pillow==11.1.0"
+
+          # --only-binary applies to every package in the command, so the plain tools get
+          # their own call: distinguishing the solver here would also forbid their
+          # sdist-only transitive dependencies.
+          "${VENV}/bin/pip" install --no-cache-dir \
+            androguard apkid capstone pyelftools requests
+
+          # apkutils2 publishes no wheel; it is pure Python, so its sdist build is safe.
+          "${VENV}/bin/pip" install --no-cache-dir apkutils2
+
+          # No `|| echo` fallback: swallowing this failure left the agent with a reduced
+          # toolchain and a green step, which is how apknife, hbctool and droidlysis went
+          # missing in 7 of 22 runs. If it breaks, the step and the job fail.
+          "${VENV}/bin/pip" install --no-cache-dir \
+            hermes-dec apksigcopier apksigtool droidlysis apknife hbctool
+
+          # Download helpers the agent used to install for itself mid-run (45071051087:
+          # cloudscraper, playwright, curl_cffi). Having them up front keeps a patch run from
+          # depending on network installs while it works. Playwright drives the image's Chrome
+          # through executable_path, so no bundled browser download is needed.
+          "${VENV}/bin/pip" install --no-cache-dir \
+            cloudscraper curl_cffi playwright
+
+          # Assert every tool is really present, so a partial install cannot pass unnoticed.
+          # pip show is name-based, so it covers packages whose module name differs.
+          missing=""
+          for pkg in androguard apkid capstone pyelftools requests lxml Pillow \
+                     apkutils2 hermes-dec apksigcopier apksigtool droidlysis apknife hbctool \
+                     cloudscraper curl_cffi playwright; do
+            "${VENV}/bin/pip" show "$pkg" >/dev/null 2>&1 || missing="${missing} ${pkg}"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Python analysis tools missing after install:${missing}"
+            exit 1
+          fi
+
+          # Fail setup here, not five minutes into the agent, if the venv lost either module.
+          "${VENV}/bin/python" -c \
+            "import PIL, lxml.etree; print('Pillow', PIL.__version__, 'lxml', lxml.etree.__version__)"
+          echo "${VENV}/bin" >> "$GITHUB_PATH"
+
+      # Mirrors answer 403 with Cloudflare's "Just a moment..." interstitial to every plain
+      # HTTP client: cloudscraper, curl_cffi (chrome110/120/124, safari17) and headless
+      # Playwright all got the challenge page in run 45071051087. Two local solvers run as
+      # their official images, the way the reference APK builder
+      # (FiorenMas/Revanced-And-Revanced-Extended-Non-Root) runs them:
+      #
+      #   8191  FlareSolverr - drives a patched Chromium and returns the solved HTML, the
+      #                       cookies and the User-Agent that solved the challenge.
+      #   8000  CloudflareBypassForScraping - a second browser stack, used when FlareSolverr's
+      #                       browser dies. The tarball install did exactly that on every
+      #                       request ("session deleted as the browser has closed the
+      #                       connection"), even with /dev/shm at 2 GB; the image ships its
+      #                       own working Chromium and needs no apt libraries or remount.
+      #
+      # Best effort on purpose: the download step falls back to curl_cffi and plain curl,
+      # and patch generation never needs a solver, so a mirror that blocks the service
+      # must not fail an otherwise good run.
+      - name: Start Cloudflare bypass services
+        id: bypass
+        if: steps.prepare.outputs.mode == 'run'
+        timeout-minutes: 10
+        run: |
+          set -uo pipefail
+
+          # The one script the agent uses for challenged pages and downloads. It caches the
+          # solved cookies and User-Agent per host and replays them: a cf_clearance cookie
+          # only passes with the UA that solved it, which is why a plain curl after a
+          # successful solve got the challenge page again.
+          CF_FETCH="${GITHUB_WORKSPACE}/.github/scripts/cf_fetch.sh"
+          chmod +x "$CF_FETCH" 2>/dev/null || true
+          echo "CF_FETCH=${CF_FETCH}" >> "$GITHUB_ENV"
+
+          docker rm -f flaresolverr cloudflarebypass >/dev/null 2>&1 || true
+
+          # GET / answering means the HTTP service is up. Chrome starts per request, so the
+          # page probe below is the real readiness test.
+          # Any HTTP answer means the service is listening; a 404 on / is normal and must not
+          # count as down. Whether its browser really works is what the page probe below tests.
+          wait_for() {
+            local url=$1
+            for _ in $(seq 1 45); do
+              if curl -s -o /dev/null --max-time 2 "$url"; then return 0; fi
+              sleep 2
+            done
+            return 1
+          }
+
+          fs_up=0
+          if docker run -d --name flaresolverr --shm-size=1g -p 8191:8191 \
+               ghcr.io/flaresolverr/flaresolverr:latest \
+               >/dev/null 2>"${RUNNER_TEMP}/docker-fs.log"; then
+            wait_for http://127.0.0.1:8191/ && fs_up=1
+          else
+            echo "::warning::FlareSolverr image could not start: $(tr -d '\n' < "${RUNNER_TEMP}/docker-fs.log")"
+          fi
+
+          cfb_up=0
+          if docker run -d --name cloudflarebypass --shm-size=1g -p 8000:8000 \
+               ghcr.io/sarperavci/cloudflarebypassforscraping:latest \
+               >/dev/null 2>"${RUNNER_TEMP}/docker-cfb.log"; then
+            wait_for http://127.0.0.1:8000/ && cfb_up=1
+          else
+            echo "::warning::CloudflareBypassForScraping image could not start: $(tr -d '\n' < "${RUNNER_TEMP}/docker-cfb.log")"
+          fi
+
+          # Probe each solver by rendering a page and checking its text, not its status code.
+          # Pointing the other solver at a closed port forces this one to answer alone.
+          fs_ok=0
+          if [ "$fs_up" -eq 1 ]; then
+            if page=$(FLARESOLVERR_URL=http://127.0.0.1:8191 CFB_URL=http://127.0.0.1:1 \
+                 "$CF_FETCH" https://example.com - 2>"${RUNNER_TEMP}/fs-probe.log") \
+               && printf '%s' "$page" | grep -qi 'example domain'; then
+              fs_ok=1
+              echo "FLARESOLVERR_URL=http://127.0.0.1:8191" >> "$GITHUB_ENV"
+              echo "FlareSolverr rendered a page and returned its cookies"
+            else
+              echo "::warning::FlareSolverr answered but did not render a test page"
+              cat "${RUNNER_TEMP}/fs-probe.log" 2>/dev/null || true
+              docker logs --tail 40 flaresolverr 2>&1 || true
+            fi
+          fi
+
+          cfb_ok=0
+          if [ "$cfb_up" -eq 1 ]; then
+            if page=$(FLARESOLVERR_URL=http://127.0.0.1:1 CFB_URL=http://127.0.0.1:8000 \
+                 "$CF_FETCH" https://example.com - 2>"${RUNNER_TEMP}/cfb-probe.log") \
+               && printf '%s' "$page" | grep -qi 'example domain'; then
+              cfb_ok=1
+              echo "CFB_URL=http://127.0.0.1:8000" >> "$GITHUB_ENV"
+              echo "CloudflareBypassForScraping rendered a page"
+            else
+              echo "::warning::CloudflareBypassForScraping did not render a test page"
+              cat "${RUNNER_TEMP}/cfb-probe.log" 2>/dev/null || true
+              docker logs --tail 40 cloudflarebypass 2>&1 || true
+            fi
+          fi
+
+          if [ "$fs_ok" -eq 0 ] && [ "$cfb_ok" -eq 0 ]; then
+            echo "::warning::No Cloudflare solver works; the agent falls back to curl_cffi/cloudscraper"
+          fi
+
+      # The app file is resolved and downloaded here, by package id, before the model
+      # starts. The agent used to spend its whole window on mirror recon (run 46587209375
+      # never fetched a file), and a run that cannot get the app cannot patch it, so this
+      # is deterministic setup and a failure here fails the job. fetch_apk.py tries the
+      # issue's own URL (an Uptodown app page, a GitHub release page or an F-Droid
+      # package page too), then APKMirror, Uptodown, APKPure, F-Droid and APKCombo, and
+      # proves the package from the downloaded manifest; see .github/scripts/fetch_apk.py.
+      - name: Download the app file
+        if: steps.prepare.outputs.mode == 'run'
+        timeout-minutes: 25
+        env:
+          ISSUE_JSON: ${{ runner.temp }}/issue.json
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 "${GITHUB_WORKSPACE}/.github/scripts/fetch_apk.py" \
+            --issue-json "${ISSUE_JSON}" \
+            --out-dir "${RUNNER_TEMP}/input"
+          test -s "${RUNNER_TEMP}/input/base.apk"
+
+      - name: Install Codex CLI
+        if: steps.prepare.outputs.mode == 'run'
+        run: |
+          set -euo pipefail
+          # Responses API only: DeepSeek's Codex integration needs 0.164 or later for the
+          # model catalog (.github/codex/models.json) and wire_api = "responses".
+          npm install --global @openai/codex@0.173.0
+          codex --version
+
+      - name: Configure AI agent
+        if: steps.prepare.outputs.mode == 'run'
+        env:
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          AI_MODEL: ${{ secrets.AI_MODEL || 'deepseek-flash' }}
+          AI_BASE_URL: ${{ secrets.AI_BASE_URL || 'https://api.deepseek.com' }}
+          CODEX_HOME: ${{ runner.temp }}/codex-home
+        run: |
+          set -euo pipefail
+
+          : "${AI_API_KEY:?Set the AI_API_KEY repository secret to a DeepSeek API key}"
+          : "${AI_MODEL:=deepseek-flash}"
+
+          case "${AI_BASE_URL}" in
+            http://*|https://*) ;;
+            *) AI_BASE_URL="https://${AI_BASE_URL}" ;;
+          esac
+
+          # Codex appends /responses itself, so base_url is the API root. Tolerate a pasted
+          # docs page, a trailing slash, or DeepSeek's /v1 alias: DeepSeek serves the
+          # Responses endpoint at https://api.deepseek.com/responses, while a gateway that
+          # genuinely needs /v1 (the OpenAI layout) keeps it.
+          while [ "${AI_BASE_URL}" != "${AI_BASE_URL%/}" ]; do
+            AI_BASE_URL="${AI_BASE_URL%/}"
+          done
+          case "${AI_BASE_URL}" in
+            */docs) AI_BASE_URL="${AI_BASE_URL%/docs}" ;;
+          esac
+          case "${AI_BASE_URL}" in
+            https://api.deepseek.com/v1) AI_BASE_URL="https://api.deepseek.com" ;;
+          esac
+
+          # The repair step starts Codex itself, so the root has to outlive this step.
+          echo "AI_BASE_URL=${AI_BASE_URL}" >> "${GITHUB_ENV}"
+
+          # Codex reads the context window, tool formats and reasoning levels from this
+          # catalog. DeepSeek's integration requires Codex 0.164+ for it.
+          mkdir -p "${CODEX_HOME}"
+          cp .github/codex/models.json "${CODEX_HOME}/models.json"
+
+          cat > "${CODEX_HOME}/config.toml" <<EOF
+          model = "${AI_MODEL}"
+          model_provider = "deepseek"
+          model_catalog_json = "${CODEX_HOME}/models.json"
+
+          # Thinking mode is off. DeepSeek lists no separate thinking price: the reasoning
+          # comes back as ordinary output tokens, so enabling it only adds to the bill and
+          # to the wait. The catalog declares "none" as a supported level, and the Responses
+          # API reads that as "disable thinking".
+          model_reasoning_effort = "none"
+          # Search and fetch are billed per request and this pipeline never needs them: the
+          # app file, the reference patches and the decompiled tree are all local.
+          web_search = "disabled"
+          suppress_unstable_features_warning = true
+          # Every line of tool output stays in the transcript and is resent on each later
+          # turn, so this cap is the main brake on input tokens. A verified patch run cost
+          # $0.02 over 25 requests at 3000; 1500 still holds a full smali method or a
+          # 40-line window, and the prompt below requires narrow ranges rather than whole
+          # files, so the cap only trims material the agent was told not to dump anyway.
+          tool_output_token_limit = 1500
+          approval_policy = "never"
+          sandbox_mode = "danger-full-access"
+
+          [model_providers.deepseek]
+          name = "DeepSeek"
+          base_url = "${AI_BASE_URL}"
+          wire_api = "responses"
+          env_key = "AI_GATEWAY_API_KEY"
+
+          # No MCP server: codex's own shell tool runs with the step's environment, so the
+          # agent sees the same RUNNER_TEMP, issue.json and solver URLs the workflow uses.
+          # Run 46672410279 lost two searches to its 10 s default timeout (exit 124), so the
+          # prompt below requires an explicit timeout_ms on every call.
+          [shell_environment_policy.filters]
+          AI_GATEWAY_API_KEY = "exclude"
+          EOF
+
+          # Speed rules. The 2026-11-22 run spent 52 of its 56 minutes waiting on model turns:
+          # every extra round trip costs ~30s, and a growing transcript makes later turns slower.
+          cat >> "${RUNNER_TEMP}/task.md" <<'EOF'
+
+          ## Working rules (CI)
+
+          - Reply with tool calls only while you work: no commentary, no plan and no
+            progress line between commands. Output tokens are the expensive half of the
+            bill, and every commentary line is resent with each later turn. Save words for
+            the one short final message.
+          - Use the shell tool for every command. Its built-in timeout is 10 seconds, which
+            kills every mirror fetch, apktool run and Gradle build, so always pass
+            `timeout_ms: 1800000` in the call. It runs with the workflow's environment, so
+            RUNNER_TEMP, APK_PATH, FLARESOLVERR_URL and CF_FETCH are already set; never
+            invent your own paths.
+          - The shell tool takes an argv array in command, not a shell string. To use a
+            pipe, redirection or quote, pass ["bash", "-lc", "<command>"]. Pass the phase
+            commands below as separate words, for example
+            ["bash", ".github/scripts/agent.sh", "status"].
+          - Never end your turn with no file changes. After each command, issue the next one
+            until the patch sources exist, the bundle builds and Morphe CLI applies it. A turn
+            that ends after one command has produced nothing and the run has failed.
+          ## Start here: one short command per phase
+
+          The repository ships .github/scripts/agent.sh. Every phase is one short command that
+          owns its own paths, flags and quoting, so nothing in your tool call can be mangled.
+          Run these in order, one shell call each:
+
+              1. bash .github/scripts/agent.sh status
+              2. bash .github/scripts/agent.sh decompile
+              3. bash .github/scripts/agent.sh refs
+              4. bash .github/scripts/agent.sh build
+              5. bash .github/scripts/agent.sh apply
+              6. bash .github/scripts/agent.sh wait      # only after a call returns exit 124
+
+          - Every phase prints its own result. If a call returns exit 124, the phase is still
+            running in the background: run `bash .github/scripts/agent.sh wait` until it prints
+            "exit code: N". Never re-run a phase that was cut off, and never start another
+            phase while one is running.
+          - A compiling patch skeleton already exists for this app. status lists the patch
+            directories; open the one named for this app and fill in its two files. Never
+            create a second patch directory or a second Compatibility declaration.
+          - Then read the decompiled tree and replace the placeholder fingerprint and patch
+            body with the real change. Build, and apply, before you finish.
+          - Run "agent.sh" with no arguments to see the command list again. Do not hand-write
+            apktool, gradle or Morphe CLI commands: the tested versions live in the script.
+          - The app file is already downloaded and verified. Never replace it. Decompile
+            exactly once. Every later search and check reads the tree the decompile command
+            printed (DECOMPILED_DIR points there too).
+          - No command may print more than 40 lines. Locate first with `rg -c` or `rg -l`, then
+            print one narrow window with `rg -n` or `sed -n 'A,Bp'` (at most 40 lines). Each
+            printed line stays in the conversation for every later turn, so never dump a whole
+            file, a whole directory listing, or a range you have already read.
+          - Read only paths a command actually printed. Every path you open or search must
+            have appeared in the output of `ls`, `find`, `rg`, `agent.sh status` or the
+            decompile command during this session; never guess a directory or file name
+            (`smali/...` when the tree has `smali_classes2/...`, or invented names such as
+            `out_classes_dex` and `jadxverify2`). When a path is unknown, spend one call on
+            `find <root> -path '*<name>*'` and use what it prints.
+          - `baksmali` is already on PATH: `baksmali d <apk-or-dex> -o <dir>`. Use that
+            command as-is. Never assemble a classpath from the Gradle cache and call
+            `java -cp ... org.jf.baksmali.Main`: the MorpheApp smali jars there do not contain
+            that class, so the call only fails and costs a turn.
+          - Do not re-verify your own patch by decompiling a second time. The workflow runs its own
+            verification after you finish; stop as soon as the patch builds and applies.
+          - Before writing patch code, read at least two reference patches for this app in one
+            batched command: the paths in `$REFERENCE_MATCHES` first, since they are matched to
+            this issue's app, then `$EXAMPLE_PATCHES_DIR` for general API style. Skip the step
+            only when both are unset or empty.
+
+          ## Git commit rules
+
+          For every git commit you create, follow these rules:
+
+          - Every commit message must include the author attribution:
+
+            Co-authored-by: Claude <claude@anthropic.com>
+          EOF
+
+          # Quoted heredoc: $FLARESOLVERR_URL must reach the agent as a variable to read at run
+          # time, not be expanded (and emptied) while the prompt is written.
+          cat >> "${RUNNER_TEMP}/task.md" <<'EOF'
+
+          ## Network access in CI
+
+          - Never install packages at runtime; this wins over older brief text that permits it.
+            `cloudscraper`, `curl_cffi` and `playwright` are already in the venv, and so are the
+            analysis tools. Chrome and Chromium are at /usr/bin/google-chrome and
+            /usr/bin/chromium; pass that to Playwright as `executable_path` (its bundled
+            browsers are not downloaded).
+          - The app file was downloaded and verified by setup. Never download another copy
+            of the app, from any host, mirror, Telegram channel or file-sharing site.
+          EOF
+
+          # CI autonomy override. The brief is already in task.md; no separate AGENTS.md is created.
+          # Keep this last so it wins if an earlier instruction mentions asking for confirmation.
+          cat >> "${RUNNER_TEMP}/task.md" <<'EOF'
+
+          ## CI autonomy override
+
+          There is no human available during this run. Never ask a question, request confirmation, or
+          wait for a user reply. Do not end with "Should I proceed?" or a plan. If a build or Morphe CLI
+          apply fails, diagnose it, fix the patch, rebuild, and retry until it applies or you have a
+          concrete blocker. Ignore any earlier instruction that asks for confirmation.
+          EOF
+
+      # The first question every run must answer is "can this agent execute anything at all?".
+      # Run 46573808937 spent its whole window on 15 exec calls that each died in 0 ms and
+      # changed nothing, so a broken tool channel now stops the job in ~2 minutes instead.
+      - name: Probe the agent shell
+        id: probe
+        if: steps.prepare.outputs.mode == 'run'
+        timeout-minutes: 10
+        env:
+          AI_GATEWAY_API_KEY: ${{ secrets.AI_API_KEY }}
+          AI_MODEL: ${{ secrets.AI_MODEL || 'deepseek-flash' }}
+          CODEX_HOME: ${{ runner.temp }}/codex-home
+        run: |
+          set -uo pipefail
+
+          PROOF="${RUNNER_TEMP}/shell-probe-proof.txt"
+          rm -f "$PROOF"
+
+          # Keep this session out of the agent's CODEX_HOME: the agent step continues its
+          # own session with `codex exec resume --last`, and that must not land on a
+          # health check. The config is copied, so the probe still uses the real provider.
+          PROBE_HOME="${RUNNER_TEMP}/codex-home-probe"
+          rm -rf "$PROBE_HOME"
+          mkdir -p "$PROBE_HOME"
+          cp "${CODEX_HOME}/config.toml" "${PROBE_HOME}/config.toml"
+          export CODEX_HOME="$PROBE_HOME"
+
+          # The agent runs everything through codex's own shell tool, so that is what gets
+          # probed: one command, and the file it writes is the proof. A model that only
+          # claims success cannot create it. The tool takes an argv array, not a shell
+          # string: run 46803623180 split a bare "printf ... > file" into arguments, so it
+          # printed to stdout and never wrote the proof. Use touch, which needs no shell.
+          cat > "${RUNNER_TEMP}/shell-probe.md" <<EOF
+          Health check, nothing else. The shell tool takes an argv array in command, not a
+          shell string. Copy this call exactly, using the shell tool once:
+
+              command: ["touch", "${PROOF}"]
+              timeout_ms: 60000
+
+          Use no other tool. Then reply with just the exit code.
+          EOF
+
+          # The gateway has served the tool list in some runs and dropped it in others (run
+          # 46666545031 had a working server and the model still saw no tools), so one miss
+          # is not a verdict.
+          tool_ok=0
+          for attempt in 1 2 3; do
+            rm -f "$PROOF"
+            probe_status=0
+            timeout --kill-after=10 150 codex exec \
+              --sandbox danger-full-access \
+              --skip-git-repo-check \
+              --model "${AI_MODEL}" \
+              --output-last-message "${RUNNER_TEMP}/shell-probe-message.md" \
+              - < "${RUNNER_TEMP}/shell-probe.md" \
+              > "${RUNNER_TEMP}/shell-probe.log" 2>&1 || probe_status=$?
+            echo "Codex probe ${attempt}/3 exited with status ${probe_status}."
+            # The probe prompt carries no brief, so its tail needs no sanitizer.
+            tail -n 12 "${RUNNER_TEMP}/shell-probe.log" 2>/dev/null || true
+            if [ -f "$PROOF" ]; then tool_ok=1; break; fi
+            sleep 10
+          done
+
+          if [ "$tool_ok" -eq 1 ]; then
+            echo "Agent shell tool works: it ran a command and created ${PROOF}."
+          else
+            # There is no tool-free fallback: without the shell tool the model cannot run
+            # agent.sh, read the APK or edit a file, so the run would burn its whole budget
+            # and produce nothing. Fail here in ~2 minutes instead.
+            echo "::error::The shell tool ran but never created ${PROOF} in three probes; check ${RUNNER_TEMP}/shell-probe.log"
+            exit 1
+          fi
+
+
+      - name: Run AI agent
+        id: agent
+        if: steps.prepare.outputs.mode == 'run'
+        # A failed or question-only run must not stop the job: the repair step below gets a
+        # chance to fix the working tree, rebuild and re-apply.
+        continue-on-error: true
+        # The only ceiling left is the platform's own cap, kept as a step limit so the
+        # packaging and upload steps still run. Nothing inside the step stops the model for
+        # being slow, quiet, or still reading: a hard patch needs minutes per turn.
+        timeout-minutes: 300
+        env:
+          AI_GATEWAY_API_KEY: ${{ secrets.AI_API_KEY }}
+          AI_MODEL: ${{ secrets.AI_MODEL || 'deepseek-flash' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CODEX_HOME: ${{ runner.temp }}/codex-home
+          MORPHE_CLI: ${{ runner.temp }}/morphe-cli.jar
+          APK_PATH: ${{ steps.prepare.outputs.apk_path }}
+          BASE_APK_PATH: ${{ steps.prepare.outputs.base_apk_path }}
+          DECOMPILED_DIR: ${{ runner.temp }}/decompiled
+          AGENT_BRIEF_DIR: ${{ runner.temp }}/brief
+          APP_NAME: ${{ steps.prepare.outputs.app_name }}
+          PACKAGE_NAME: ${{ steps.prepare.outputs.package_name }}
+        run: |
+          set -uo pipefail
+          KIT="${GITHUB_WORKSPACE}/.github/scripts/agent.sh"
+          chmod +x "$KIT" 2>/dev/null || true
+          # Record what is already changed before the model starts; re-recording after the
+          # scaffold below lets `agent.sh changed` tell a real patch from the workflow's
+          # untouched placeholders.
+          "$KIT" snapshot || echo "::warning::Could not record the pre-agent snapshot"
+
+          # Codex echoes its prompt, which contains the private run brief. The transcript is
+          # never printed raw: it goes through stream_agent_log.py, which drops every line that
+          # matches the brief, and the full copy stays in runner temp.
+          LOG="${RUNNER_TEMP}/agent-output.log"
+          TASK_SNAPSHOT="${RUNNER_TEMP}/task-private-scan.md"
+          : > "$LOG"
+          # The prompt no longer carries the brief, so the sanitizer reads the private bundle
+          # prepare wrote; fall back to the task file if an older prepare did not write one.
+          cp "${RUNNER_TEMP}/private-scan.md" "$TASK_SNAPSHOT" 2>/dev/null \
+            || cp "${RUNNER_TEMP}/task.md" "$TASK_SNAPSHOT" 2>/dev/null || true
+
+          # Always stream. A step that prints nothing for an hour looks hung and gets
+          # cancelled, so the transcript is sanitized and printed line by line and the
+          # heartbeat keeps the log alive while codex is thinking instead of printing.
+          # No budgets: runs 46803623180 and 46807664277 both failed because the wrapper
+          # decided the model was too slow or too read-only and killed it mid-work, not
+          # because the model was stuck. The loop below only reports progress.
+          STREAM="${RUNNER_TEMP}/agent-stream.log"
+          WATCH_INTERVAL="${AGENT_WATCH_INTERVAL:-30}"
+          : > "$STREAM"
+
+          # No heartbeat file any more: the watchdog below counts a growing codex log as
+          # progress, and the shell tool logs one line per call.
+
+          # Give the model a compiling target and a one-screen environment report before it
+          # starts. Run 46587209375 spent ten minutes rediscovering paths and never wrote a
+          # file; with the skeleton in place the run always has a patch directory to edit and
+          # the watchdog below measures new work against it.
+          "$KIT" status || echo "::warning::agent.sh status failed"
+          "$KIT" skeleton \
+            || echo "::warning::Could not create the patch skeleton; the agent creates it with: agent.sh skeleton"
+          "$KIT" snapshot || echo "::warning::Could not record the scaffold snapshot"
+
+          start=$(date +%s)
+          codex exec \
+            --sandbox danger-full-access \
+            --skip-git-repo-check \
+            --model "${AI_MODEL}" \
+            --output-last-message "${RUNNER_TEMP}/agent-message.md" \
+            - < "${RUNNER_TEMP}/task.md" > "$LOG" 2>&1 &
+          codex_pid=$!
+
+          # Show progress while it runs. The sanitized copy is kept so a failure can be
+          # diagnosed from the run's artifacts instead of an empty log.
+          tail -n +1 -F "$LOG" --pid="$codex_pid" 2>/dev/null \
+            | python3 -u "${GITHUB_WORKSPACE}/.github/scripts/stream_agent_log.py" "$TASK_SNAPSHOT" \
+            | tee -a "$STREAM" &
+          stream_pid=$!
+
+          acted=0
+          real_changes=no
+          checkpointed=0
+          while kill -0 "$codex_pid" 2>/dev/null; do
+            sleep "$WATCH_INTERVAL"
+            size=$(wc -c < "$LOG" 2>/dev/null || echo 0)
+            # The shell tool logs "exec" before each call and "bash ..." with its result;
+            # either one proves the agent is executing, not just thinking.
+            if grep -qE '^(exec|apply_patch|bash )' "$LOG" 2>/dev/null; then acted=1; fi
+            if "$KIT" changed >/dev/null 2>&1; then real_changes=yes; else real_changes=no; fi
+            elapsed=$(( $(date +%s) - start ))
+            # No-write checkpoint. Run 47047385805 put 108 minutes and 208 KB of output on the
+            # clock before writing a single file, and 47040974278 wrote its first file at 114
+            # minutes; the knowledge itself arrives much earlier (the target classes after 3
+            # minutes, the licence check after 35). So once 45 minutes have passed with nothing
+            # on disk, stop this turn and resume the same session below with a write-first
+            # instruction. 45 and not 30: a licence-gated app still has to find its second gate
+            # (the signature kill only surfaced at 61 minutes) before the patch is worth
+            # building, and the resume keeps everything the turn already read.
+            if [ "$real_changes" = "no" ] && [ "$elapsed" -ge 2700 ] && [ "$checkpointed" -eq 0 ]; then
+              checkpointed=1
+              echo "::warning::No file written after $(( elapsed / 60 )) minutes; stopping this turn to resume with a write-first instruction."
+              kill "$codex_pid" 2>/dev/null || true
+              sleep 5
+              kill -9 "$codex_pid" 2>/dev/null || true
+              break
+            fi
+            echo "::notice::agent running: ${elapsed}s elapsed, $(( size / 1024 )) KB output, tool calls: $([ "$acted" -eq 1 ] && echo yes || echo no), real changes: ${real_changes}"
+          done
+
+          # `bash -e` is the step shell: a bare `wait` on a killed child would abort the
+          # script here and skip the outputs below.
+          status=0
+          wait "$codex_pid" 2>/dev/null || status=$?
+          sleep 2
+          kill "$stream_pid" 2>/dev/null || true
+
+          # The checkpoint terminates the turn with SIGTERM (status 143), and the resume loop
+          # below only continues after a clean exit or a timeout. Present the checkpoint kill
+          # as a timeout so the same session is resumed instead of the step failing.
+          if [ "$checkpointed" -eq 1 ]; then
+            status=124
+          fi
+
+          echo "Codex exited with status ${status}. Full output is in the runner temp directory."
+
+          # The model ends a turn without writing when it has not finished thinking (run
+          # 46807664277: 21 minutes of smali research, an empty final message, exit 0), or a
+          # watchdog stops it at the 45-minute no-write checkpoint. Keep continuing the same
+          # session until it actually changes the tree: a fresh process pays for the whole
+          # prompt again and usually stops at the same place, while `resume --last` keeps every
+          # file the turn already read. Every continuation gets its own 45-minute checkpoint,
+          # because a resume can spend just as long reading as the first turn did, and the
+          # write-first instruction only takes effect once that turn is actually stopped. Three
+          # checkpoint stops (the first turn plus two continuations) are the cap: after that
+          # nothing has been written in over two hours and failing is cheaper than spinning.
+          nudge=0
+          while ! "$KIT" changed >/dev/null 2>&1 \
+                && { [ "$status" -eq 0 ] || [ "$status" -eq 124 ]; }; do
+            nudge=$((nudge + 1))
+            echo "::warning::The agent ended its turn without changing anything; continuing the session (${nudge})."
+            NUDGE_LOG="${RUNNER_TEMP}/agent-nudge-${nudge}.log"
+            : > "$NUDGE_LOG"
+            codex exec \
+              --sandbox danger-full-access \
+              --skip-git-repo-check \
+              --model "${AI_MODEL}" \
+              resume --last \
+              "You have written no patch files yet. Write the skeleton now from what you have already read: create the fingerprint and patch files with your best current guess, then keep researching and refine them in place. Do not restart the investigation and do not restate the plan. Run .github/scripts/agent.sh status first, and pass timeout_ms: 1800000 on every shell call." \
+              > "$NUDGE_LOG" 2>&1 &
+            nudge_pid=$!
+            # Stream the continuation live, exactly like the first turn. Before this a
+            # continuation ran silently and only printed its last 40 lines afterwards, so
+            # 25 minutes of real work looked like a hang.
+            tail -n +1 -F "$NUDGE_LOG" --pid="$nudge_pid" 2>/dev/null \
+              | python3 -u "${GITHUB_WORKSPACE}/.github/scripts/stream_agent_log.py" "$TASK_SNAPSHOT" \
+              | tee -a "$STREAM" &
+            nudge_stream=$!
+            # Same no-write checkpoint as the first turn, measured from this continuation's
+            # own start: a resumed session explores as happily as a fresh one, and the nudge
+            # can only change the phase if the turn is stopped and resumed with it.
+            nudge_start=$(date +%s)
+            nudge_checkpoint=0
+            stop_run=0
+            while kill -0 "$nudge_pid" 2>/dev/null; do
+              sleep "$WATCH_INTERVAL"
+              size=$(wc -c < "$NUDGE_LOG" 2>/dev/null || echo 0)
+              if "$KIT" changed >/dev/null 2>&1; then real_changes=yes; else real_changes=no; fi
+              elapsed=$(( $(date +%s) - nudge_start ))
+              if [ "$real_changes" = "no" ] && [ "$elapsed" -ge 2700 ]; then
+                nudge_checkpoint=1
+                checkpointed=$((checkpointed + 1))
+                echo "::warning::Continuation ${nudge} wrote nothing after $(( elapsed / 60 )) minutes; stopping it to resume with a write-first instruction."
+                kill "$nudge_pid" 2>/dev/null || true
+                sleep 5
+                kill -9 "$nudge_pid" 2>/dev/null || true
+                if [ "$checkpointed" -ge 3 ]; then stop_run=1; fi
+                break
+              fi
+              echo "::notice::continuation ${nudge} running: $(( $(date +%s) - start ))s total, $(( size / 1024 )) KB output, real changes: ${real_changes}"
+            done
+            status=0
+            wait "$nudge_pid" 2>/dev/null || status=$?
+            sleep 2
+            kill "$nudge_stream" 2>/dev/null || true
+            # A checkpoint kill exits 143; present it as a timeout so the loop above resumes
+            # the same session instead of falling through to the patch checks.
+            if [ "$nudge_checkpoint" -eq 1 ]; then
+              status=124
+            fi
+            echo "Continuation ${nudge} exited with status ${status}."
+            if [ ! -s "$NUDGE_LOG" ] && ! "$KIT" changed >/dev/null 2>&1; then
+              echo "::error::Continuation ${nudge} produced no output at all; not resuming again."
+              status=1
+              break
+            fi
+            if [ "$stop_run" -eq 1 ]; then
+              echo "::error::Three checkpoint stops and still no files; the agent is not going to write a patch in this run."
+              status=1
+              break
+            fi
+          done
+          python3 - "$LOG" "$TASK_SNAPSHOT" <<'PY' || true
+          import os
+          import re
+          import sys
+          from collections import deque
+          from pathlib import Path
+
+          log_path, task_path = sys.argv[1:3]
+          ansi = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+          safe_line = re.compile(
+              r"^(?:-{3,}|"
+              r"(?:model|provider|approval|sandbox|workdir|reasoning effort|session|tokens used)\b|"
+              r"(?:error|warning|fatal|failure)\b|"
+              r"(?:codex exited|process exited|exit code)\b)",
+              re.IGNORECASE,
+          )
+          secret_keys = (
+              "AI_GATEWAY_API_KEY",
+              "GITHUB_TOKEN",
+          )
+          secrets = [
+              os.environ[key]
+              for key in secret_keys
+              if len(os.environ.get(key, "")) >= 8
+          ]
+
+          private = ""
+          task = Path(task_path)
+          if task.is_file():
+              text = task.read_text(encoding="utf-8", errors="replace")
+              brief_start = "<!-- agent-brief:start -->"
+              brief_end = "<!-- agent-brief:end -->"
+              if brief_start in text and brief_end in text:
+                  private += "\n" + text.split(brief_start, 1)[1].split(brief_end, 1)[0]
+
+          private_lines = {
+              re.sub(r"\s+", " ", line).strip().lower()
+              for line in private.splitlines()
+              if len(line.strip()) >= 12
+          }
+          private_ngrams = set()
+          for line in private_lines:
+              words = re.findall(r"[a-z0-9]+", line)
+              for index in range(len(words) - 2):
+                  private_ngrams.add(" ".join(words[index:index + 3]))
+          private_tokens = {
+              token.lower()
+              for token in re.findall(r"[A-Za-z0-9_\-]{6,}", private)
+          }
+          private_tokens.update(
+              token.lower()
+              for token in re.findall(r"\b[A-Z][A-Z0-9_\-]{2,}\b", private)
+          )
+
+          def sanitize(value: str) -> str:
+              value = ansi.sub("", value).replace("\r", "")
+              for secret in secrets:
+                  value = value.replace(secret, "[REDACTED]")
+              value = re.sub(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b", "[REDACTED]", value)
+              value = re.sub(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", "[REDACTED]", value)
+              value = re.sub(r"\bsk-[A-Za-z0-9]{20,}\b", "[REDACTED]", value)
+              value = re.sub(
+                  r"(?i)\b(api[_-]?key|token|secret|password)\s*[:=]\s*\S+",
+                  r"\1=[REDACTED]",
+                  value,
+              )
+              return value[:300]
+
+          lines = deque(maxlen=200)
+          try:
+              with open(log_path, encoding="utf-8", errors="replace") as handle:
+                  for raw in handle:
+                      lines.append(raw.rstrip("\n"))
+          except FileNotFoundError:
+              pass
+
+          tail = []
+          for raw in lines:
+              line = sanitize(raw).strip()
+              if not line or not safe_line.match(line):
+                  continue
+              normalized = re.sub(r"\s+", " ", line).lower()
+              if any(item in normalized for item in private_lines):
+                  continue
+              if any(ngram in normalized for ngram in private_ngrams):
+                  continue
+              if private_tokens & set(re.findall(r"[a-z0-9_\-]{6,}", normalized)):
+                  continue
+              tail.append(line)
+
+          if tail:
+              print("--- sanitized agent output tail ---")
+              for line in tail[-15:]:
+                  print(line)
+          else:
+              print("--- no safe agent output lines to display ---")
+          PY
+
+          # A run that changed nothing and left no final message has nothing to repair;
+          # the repair step skips on acted=no instead of idling for its whole cap.
+          changes=0
+          # A finished tree outranks whatever status the last turn left behind.
+          if "$KIT" changed >/dev/null 2>&1; then changes=1; status=0; fi
+          if grep -qE '^(exec|apply_patch|bash )' "$LOG" 2>/dev/null; then acted=1; fi
+          if [ "$changes" -eq 0 ] && [ ! -s "${RUNNER_TEMP}/agent-message.md" ]; then
+            echo "::error::The agent wrote nothing and left no final message; nothing for a repair attempt to continue."
+            status=1
+            acted=0
+          fi
+          if [ "$changes" -eq 0 ]; then
+            echo "acted=no" >> "$GITHUB_OUTPUT"
+            echo "::notice::No changes beyond the prepare scaffold; skipping repair, which cannot succeed."
+          else
+            echo "acted=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+          exit "$status"
+
+      # A run with no listing, no app file, or an untouched scaffold cannot build or repair
+      # anything: stop before the ~20-minute build and the two ~20-minute repair attempts.
+      - name: Check the agent made progress
+        id: progress
+        if: always() && steps.prepare.outputs.mode == 'run'
+        run: |
+          set -uo pipefail
+          STATUS=0
+          RESULT=$(bash .github/scripts/agent.sh progress) || STATUS=$?
+          printf '%s\n' "$RESULT"
+          if [ "$STATUS" -eq 0 ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "The agent has an app file and changed something beyond the scaffold."
+            exit 0
+          fi
+          REASON=$(printf '%s\n' "$RESULT" | head -n 1 | cut -d'|' -f2-)
+          [ -n "$REASON" ] || REASON="the agent produced no usable work"
+          echo "ready=false" >> "$GITHUB_OUTPUT"
+          printf 'failed|Stopped before the build: %s\n' "$REASON" > "${RUNNER_TEMP}/verify-status"
+          echo "::error::Stopping early: $REASON"
+          exit 1
+
+      - name: Validate generated changes
+        id: validate_changes
+        if: steps.prepare.outputs.mode == 'run' && steps.agent.outcome == 'success' && steps.progress.outputs.ready == 'true'
+        # Keep going so the repair step can fix validation/build/apply failures.
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          python3 "${RUNNER_TEMP}/ai_patch.py" validate 2>&1 | tee "${RUNNER_TEMP}/validate.log"
+
+      - name: Build patch bundle
+        id: build_bundle
+        if: steps.prepare.outputs.mode == 'run' && steps.validate_changes.outcome == 'success'
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -o pipefail
+          ./gradlew :patches:buildAndroid --no-daemon 2>&1 | tee "${RUNNER_TEMP}/build.log"
+
+      - name: Verify patch against the APK
+        id: verify_patch
+        if: steps.prepare.outputs.mode == 'run' && steps.build_bundle.outcome == 'success'
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APK_PATH: ${{ steps.prepare.outputs.apk_path }}
+          MORPHE_CLI: ${{ runner.temp }}/morphe-cli.jar
+        run: |
+          set -euo pipefail
+          python3 "${RUNNER_TEMP}/ai_patch.py" verify
+          STATUS=$(cut -d'|' -f1 "${RUNNER_TEMP}/verify-status" 2>/dev/null || true)
+          case "$STATUS" in
+            verified|skipped) ;;
+            *)
+              echo "::error::Morphe CLI verification did not succeed (status: ${STATUS:-missing})"
+              exit 1
+              ;;
+          esac
+          echo "Verification status: ${STATUS}"
+
+      - name: Repair patch after failed verification
+        if: |
+          steps.prepare.outputs.mode == 'run' &&
+          steps.progress.outputs.ready == 'true' &&
+          steps.agent.outputs.acted != 'no' &&
+          (steps.agent.outcome == 'failure' ||
+           steps.validate_changes.outcome == 'failure' ||
+           steps.build_bundle.outcome == 'failure' ||
+           steps.verify_patch.outcome == 'failure')
+        # 2 attempts x 20 min plus the validate/build/verify tail, inside the job cap. Each
+        # attempt is also killed early when it stops making progress (see the watchdog below).
+        timeout-minutes: 55
+        env:
+          AI_GATEWAY_API_KEY: ${{ secrets.AI_API_KEY }}
+          AI_MODEL: ${{ secrets.AI_MODEL || 'deepseek-flash' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CODEX_HOME: ${{ runner.temp }}/codex-home
+          MORPHE_CLI: ${{ runner.temp }}/morphe-cli.jar
+          APK_PATH: ${{ steps.prepare.outputs.apk_path }}
+          BASE_APK_PATH: ${{ steps.prepare.outputs.base_apk_path }}
+          DECOMPILED_DIR: ${{ runner.temp }}/decompiled
+          AGENT_BRIEF_DIR: ${{ runner.temp }}/brief
+          INITIAL_AGENT_OUTCOME: ${{ steps.agent.outcome }}
+          INITIAL_VALIDATE_OUTCOME: ${{ steps.validate_changes.outcome }}
+          INITIAL_BUILD_OUTCOME: ${{ steps.build_bundle.outcome }}
+          INITIAL_VERIFY_OUTCOME: ${{ steps.verify_patch.outcome }}
+        run: |
+          set -uo pipefail
+
+          # No user can answer questions mid-run. Feed the failure back to the agent and make it
+          # repair the existing working tree, rebuild, and re-apply. Codex output stays in
+          # runner temp because its prompt contains the private run brief.
+          INITIAL_STAGE="the initial attempt"
+          INITIAL_LOG=""
+          if [ "${INITIAL_AGENT_OUTCOME}" = "failure" ]; then
+            INITIAL_STAGE="the initial agent run"
+          elif [ "${INITIAL_VALIDATE_OUTCOME}" = "failure" ]; then
+            INITIAL_STAGE="validation"
+            INITIAL_LOG="${RUNNER_TEMP}/validate.log"
+          elif [ "${INITIAL_BUILD_OUTCOME}" = "failure" ]; then
+            INITIAL_STAGE="the Gradle build"
+            INITIAL_LOG="${RUNNER_TEMP}/build.log"
+          elif [ "${INITIAL_VERIFY_OUTCOME}" = "failure" ]; then
+            INITIAL_STAGE="Morphe CLI apply"
+            INITIAL_LOG="${RUNNER_TEMP}/verify.log"
+          fi
+
+          # Same shape as the main agent: the loop below only reports progress. Repair gets
+          # the step's own timeout and nothing else, so a slow attempt is not killed mid-work.
+          WATCH_INTERVAL="${AGENT_WATCH_INTERVAL:-30}"
+
+          for attempt in 1 2; do
+            echo "Automatic repair attempt ${attempt} after ${INITIAL_STAGE} failed."
+            # A repair is only cheap when it continues the first attempt. Tell it exactly
+            # what that attempt left on disk, and drop the "fix the existing changes" line
+            # when there are none: run 45306413889 got that text after a run that edited
+            # nothing, so attempt 1 re-read the whole task from scratch.
+            CHANGES=$(git status --porcelain -uall 2>/dev/null | wc -l)
+            NOTES_DIR="${RUNNER_TEMP}/notes"
+            AGENT_MSG="${RUNNER_TEMP}/agent-message.md"
+            DECOMPILED="${DECOMPILED_DIR:-${RUNNER_TEMP}/decompiled}"
+            # A split bundle is saved as app.xapk/apkm/apks and recorded in issue.json;
+            # ${APK_PATH} still points at prepare's app.apk, which then does not exist.
+            APP_FILE=$(jq -r '.apk_path // empty' "${RUNNER_TEMP}/issue.json" 2>/dev/null || true)
+            [ -n "${APP_FILE:-}" ] || APP_FILE="${APK_PATH:-${RUNNER_TEMP}/input/app.apk}"
+            BASE_FILE="${BASE_APK_PATH:-${RUNNER_TEMP}/input/base.apk}"
+            cp "${RUNNER_TEMP}/task.md" "${RUNNER_TEMP}/repair-task.md"
+            {
+              echo ""
+              echo "## Automatic repair attempt ${attempt}"
+              echo ""
+              echo "Nobody can answer questions during this run. Do not ask for confirmation,"
+              echo "do not ask \"should I proceed?\", and do not wait for a user reply."
+              if [ "${CHANGES:-0}" -gt 0 ]; then
+                echo "The previous attempt failed at ${INITIAL_STAGE}. Fix the existing changes"
+                echo "in the working tree, rebuild, and re-apply the patch with Morphe CLI."
+              else
+                echo "The previous attempt failed at ${INITIAL_STAGE} and left no file changes."
+                echo "Do not repeat its research. These paths are fixed for this run:"
+                echo ""
+                echo "- app file: ${APP_FILE}"
+                echo "- base APK: ${BASE_FILE}"
+                echo "- decompiled tree: ${DECOMPILED}"
+                echo "- analysis notes: ${NOTES_DIR}"
+                echo ""
+                echo "Write the patch sources first, then build and apply. A partial patch"
+                echo "that compiles is worth more than another round of analysis."
+              fi
+              # Only claim the download and decompile are done when they are. Run 46672410279
+              # told attempts 1 and 2 "both are already done" after a run that never fetched
+              # anything; both attempts then hunted for a file the prompt had promised and the
+              # run ended at verify with "APK not found".
+              if [ -s "$APP_FILE" ] && [ -s "$BASE_FILE" ]; then
+                echo "The app file and base APK are already on disk. Do not download them again."
+                if [ -f "${DECOMPILED}/apktool.yml" ]; then
+                  echo "The decompiled tree is already there. Do not decompile it again."
+                else
+                  echo "It is not decompiled yet. Run: bash .github/scripts/agent.sh decompile"
+                fi
+              else
+                echo "The app file is missing: ${APP_FILE} is empty."
+                echo "Setup downloads it before the agent runs, so this run cannot be repaired;"
+                echo "stop and report that the app file disappeared."
+              fi
+              echo "Retry on your own until it applies cleanly or you hit a concrete blocker."
+              echo ""
+              if [ -s "$AGENT_MSG" ]; then
+                echo "### What the previous attempt concluded"
+                echo ""
+                tail -c 3000 "$AGENT_MSG" || true
+                echo ""
+              fi
+              if [ -n "${INITIAL_LOG}" ] && [ -f "${INITIAL_LOG}" ]; then
+                echo "### Failure output"
+                echo ""
+                tail -c 12000 "${INITIAL_LOG}" || true
+                echo ""
+              fi
+            } >> "${RUNNER_TEMP}/repair-task.md"
+
+            # Same live stream as the main agent: a repair attempt can run for 30+ minutes with
+            # no output, which looks hung and gets cancelled. The prompt carries the private
+            # brief, so the raw transcript stays in runner temp and only sanitized lines print.
+            CODEX_LOG="${RUNNER_TEMP}/repair-${attempt}-codex.log"
+            REPAIR_SNAPSHOT="${RUNNER_TEMP}/repair-${attempt}-private-scan.md"
+            : > "$CODEX_LOG"
+            cp "${RUNNER_TEMP}/private-scan.md" "$REPAIR_SNAPSHOT" 2>/dev/null \
+              || cp "${RUNNER_TEMP}/repair-task.md" "$REPAIR_SNAPSHOT" 2>/dev/null || true
+            # Same live stream as the main agent; nothing here stops the model.
+            start=$(date +%s)
+            REPAIR_STREAM="${RUNNER_TEMP}/repair-${attempt}-stream.log"
+            : > "$REPAIR_STREAM"
+            acted=0
+            stalled=""
+            codex exec \
+              --sandbox danger-full-access \
+              --skip-git-repo-check \
+              --model "${AI_MODEL}" \
+              --output-last-message "${RUNNER_TEMP}/repair-message-${attempt}.md" \
+              - < "${RUNNER_TEMP}/repair-task.md" > "$CODEX_LOG" 2>&1 &
+            codex_pid=$!
+
+            tail -n +1 -F "$CODEX_LOG" --pid="$codex_pid" 2>/dev/null \
+              | python3 -u "${GITHUB_WORKSPACE}/.github/scripts/stream_agent_log.py" "$REPAIR_SNAPSHOT" \
+              | tee -a "$REPAIR_STREAM" &
+            stream_pid=$!
+
+            while kill -0 "$codex_pid" 2>/dev/null; do
+              sleep "$WATCH_INTERVAL"
+              elapsed=$(( $(date +%s) - start ))
+              size=$(wc -c < "$CODEX_LOG" 2>/dev/null || echo 0)
+              if grep -qE '^(exec|apply_patch|bash )' "$CODEX_LOG" 2>/dev/null; then acted=1; fi
+              echo "::notice::repair attempt ${attempt} running: ${elapsed}s elapsed, $(( size / 1024 )) KB output, tool calls: $([ "$acted" -eq 1 ] && echo yes || echo no)"
+              # The one thing waiting cannot fix: the gateway rejects an over-long
+              # conversation and Codex retries the same too-large request forever
+              # (45054806897). That is a dead end, not a slow model.
+              if grep -q 'maximum context length' "$CODEX_LOG" 2>/dev/null; then
+                stalled="the model context limit was exceeded"
+                break
+              fi
+            done
+
+            codex_status=0
+            wait "$codex_pid" 2>/dev/null || codex_status=$?
+            [ -n "$stalled" ] && codex_status=124
+            sleep 2
+            kill "$stream_pid" 2>/dev/null || true
+            echo "Repair Codex attempt ${attempt} exited with status ${codex_status} after $(( $(date +%s) - start ))s."
+
+            if [ "$codex_status" = "124" ] || [ -n "$stalled" ]; then
+              # A killed attempt cannot have produced a valid tree, so its validation is wasted
+              # time. If the first attempt never called a tool, a second identical attempt would
+              # wedge the same way (44986227483, 45027445435).
+              if [ "$attempt" -eq 1 ] && [ "$acted" -eq 0 ]; then
+                echo "::error::Repair attempt 1 never called a tool (${stalled:-exit 124}); a second attempt would wedge the same way."
+                exit 1
+              fi
+              echo "::warning::Skipping validation for repair attempt ${attempt}: the agent was stopped before finishing."
+              INITIAL_STAGE="the stopped repair attempt ${attempt}"
+              INITIAL_LOG=""
+              continue
+            fi
+
+            VALIDATE_LOG="${RUNNER_TEMP}/repair-${attempt}-validate.log"
+            BUILD_LOG="${RUNNER_TEMP}/repair-${attempt}-build.log"
+            VERIFY_STEP_LOG="${RUNNER_TEMP}/repair-${attempt}-verify.log"
+            INITIAL_STAGE=""
+            INITIAL_LOG=""
+
+            if ! python3 "${RUNNER_TEMP}/ai_patch.py" validate > "$VALIDATE_LOG" 2>&1; then
+              INITIAL_STAGE="validation"
+              INITIAL_LOG="$VALIDATE_LOG"
+            elif ! ./gradlew :patches:buildAndroid --no-daemon > "$BUILD_LOG" 2>&1; then
+              INITIAL_STAGE="the Gradle build"
+              INITIAL_LOG="$BUILD_LOG"
+            elif ! python3 "${RUNNER_TEMP}/ai_patch.py" verify > "$VERIFY_STEP_LOG" 2>&1; then
+              INITIAL_STAGE="Morphe CLI apply"
+              INITIAL_LOG="${RUNNER_TEMP}/verify.log"
+            else
+              echo "Repair attempt ${attempt} built and applied successfully."
+              exit 0
+            fi
+
+            echo "::warning::Repair attempt ${attempt} failed at ${INITIAL_STAGE}."
+            if [ -n "${INITIAL_LOG}" ] && [ -f "${INITIAL_LOG}" ]; then
+              tail -n 20 "${INITIAL_LOG}" || true
+            fi
+          done
+
+          echo "::error::Automatic repair attempts did not produce a patch that applies."
+          exit 1
+
+      - name: Package result
+        if: always() && steps.prepare.outputs.mode == 'run'
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/ai-patch-result"
+
+          git add -N -- patches/src extensions/extension/src 2>/dev/null || true
+          git diff --binary -- patches/src extensions/extension/src > "${RUNNER_TEMP}/ai-patch-result/agent.patch" || true
+
+          for file in issue.json verify-status prepare-error.txt; do
+            if [ -f "${RUNNER_TEMP}/${file}" ]; then
+              cp "${RUNNER_TEMP}/${file}" "${RUNNER_TEMP}/ai-patch-result/${file}"
+            fi
+          done
+          if [ -f "${RUNNER_TEMP}/verify.log" ]; then
+            tail -c 100000 "${RUNNER_TEMP}/verify.log" > "${RUNNER_TEMP}/ai-patch-result/verify.log" || true
+          fi
+          # Sanitized agent transcript: already stripped of the private brief, so a failed run
+          # can be diagnosed from the artifact instead of an empty log.
+          if [ -f "${RUNNER_TEMP}/agent-stream.log" ]; then
+            tail -c 200000 "${RUNNER_TEMP}/agent-stream.log" > "${RUNNER_TEMP}/ai-patch-result/agent-stream.log" || true
+          fi
+
+      - name: Upload result
+        if: always() && steps.prepare.outputs.mode == 'run'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-patch-result
+          path: ${{ runner.temp }}/ai-patch-result
+          retention-days: 7
+          if-no-files-found: ignore
+
+      # The runtime-verified APK, so a tester can install what the run produced without
+      # rebuilding the .mpp. GitHub always wraps artifacts in a zip; there is no raw-file URL.
+      - name: Collect patched APK
+        id: collect_apk
+        if: always() && steps.prepare.outputs.mode == 'run'
+        run: |
+          set -uo pipefail
+          STATUS=$(cut -d'|' -f1 "${RUNNER_TEMP}/verify-status" 2>/dev/null || true)
+          if [ "$STATUS" != "verified" ]; then
+            echo "Verification status is '${STATUS:-missing}'; no patched APK to publish."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Morphe CLI writes its output next to the input APK or into its own working
+          # directory depending on the build, so take the newest APK that is not an input.
+          PATCHED=$(find "${RUNNER_TEMP}" -maxdepth 3 -type f -name '*.apk' \
+            ! -path "${RUNNER_TEMP}/input/app.apk" \
+            ! -path "${RUNNER_TEMP}/input/base.apk" \
+            -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2-)
+          if [ -z "${PATCHED:-}" ] || [ ! -s "$PATCHED" ]; then
+            echo "::warning::Verification passed but no patched APK was found on the runner."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          APP_NAME=$(jq -r '.app_name // "app"' "${RUNNER_TEMP}/issue.json" 2>/dev/null \
+            | tr -d '\r\n' | sed 's/[^A-Za-z0-9._-]/_/g' | cut -c1-40)
+          [ -n "${APP_NAME}" ] || APP_NAME="app"
+          mkdir -p "${RUNNER_TEMP}/ai-patch-apk"
+          ASSET="${APP_NAME}-issue-${ISSUE_NUMBER}-patched.apk"
+          cp "$PATCHED" "${RUNNER_TEMP}/ai-patch-apk/${ASSET}"
+          echo "found=true" >> "$GITHUB_OUTPUT"
+          echo "Collected ${ASSET} ($(du -h "$PATCHED" | cut -f1))"
+
+      - name: Upload patched APK
+        if: always() && steps.collect_apk.outputs.found == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          # `archive: false` stores the file as-is, so the artifact on the run page is the .apk
+          # itself rather than a zip. Only one file can be uploaded this way, and the file's
+          # name becomes the artifact name (`name` is ignored).
+          path: ${{ runner.temp }}/ai-patch-apk/*.apk
+          archive: false
+          retention-days: 7
+          if-no-files-found: ignore
+
+  publish:
+    name: Publish patch
+    needs: agent
+    if: success() && needs.agent.outputs.mode == 'run'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+      issues: write
+      actions: write
+      packages: read
+    env:
+      ISSUE_NUMBER: ${{ github.event.issue.number || github.event.inputs.issue_number }}
+    steps:
+      - name: Checkout dev
+        uses: actions/checkout@v7
+        with:
+          ref: dev
+          fetch-depth: 0
+          # Keep the token in the local git config so `git push` below authenticates
+          # through checkout instead of a hand-built http.extraheader.
+          persist-credentials: true
+
+      # Trusted copy: the artifact is applied after this, so it cannot replace the validator.
+      - name: Pin helper script
+        run: cp .github/scripts/ai_patch.py "${RUNNER_TEMP}/ai_patch.py"
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # Same Gradle cache as the agent job: this job's bundle build starts cold otherwise.
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: ${{ github.ref_name != 'dev' && github.ref_name != 'main' }}
+
+      - name: Download result
+        uses: actions/download-artifact@v4
+        with:
+          name: ai-patch-result
+          path: ${{ runner.temp }}/ai-patch-result
+
+      - name: Apply generated patch
+        run: |
+          set -euo pipefail
+          PATCH_FILE="${RUNNER_TEMP}/ai-patch-result/agent.patch"
+          if [ ! -s "${PATCH_FILE}" ]; then
+            echo "::error::The agent produced no changes to publish"
+            exit 1
+          fi
+          git apply --binary --whitespace=nowarn "${PATCH_FILE}"
+
+          for file in issue.json verify-status verify.log; do
+            if [ -f "${RUNNER_TEMP}/ai-patch-result/${file}" ]; then
+              cp "${RUNNER_TEMP}/ai-patch-result/${file}" "${RUNNER_TEMP}/${file}"
+            fi
+          done
+
+      # Defence in depth: even if the agent job were to report success with a failed verification
+      # status, never push a dev build whose patch was not verified or explicitly skipped.
+      - name: Require successful verification
+        run: |
+          set -euo pipefail
+          STATUS_FILE="${RUNNER_TEMP}/verify-status"
+          if [ ! -f "$STATUS_FILE" ]; then
+            echo "::error::No verification result was recorded; refusing to publish"
+            exit 1
+          fi
+          STATUS=$(cut -d'|' -f1 "$STATUS_FILE")
+          case "$STATUS" in
+            verified|skipped) ;;
+            *)
+              echo "::error::Verification status '${STATUS}' does not allow publishing"
+              exit 1
+              ;;
+          esac
+          echo "Verification status: ${STATUS}"
+
+      - name: Validate generated changes
+        run: python3 "${RUNNER_TEMP}/ai_patch.py" validate
+
+      - name: Build patch bundle
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./gradlew :patches:buildAndroid --no-daemon
+
+      - name: Commit and push to dev
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          APP_NAME="app"
+          if [ -f "${RUNNER_TEMP}/issue.json" ]; then
+            APP_NAME=$(jq -r '.app_name // "app"' "${RUNNER_TEMP}/issue.json")
+          fi
+          APP_SAFE=$(printf '%s' "${APP_NAME}" | tr -d '\r\n' | cut -c1-60)
+
+          git add -A -- patches/src extensions/extension/src
+          if git diff --cached --quiet; then
+            echo "::error::Nothing to commit"
+            exit 1
+          fi
+          git commit \
+            -m "feat(patches): add ${APP_SAFE} patch (#${ISSUE_NUMBER})" \
+            -m "Automated patch generated from issue #${ISSUE_NUMBER}."
+
+          git fetch origin dev
+          git rebase origin/dev
+
+          git push origin HEAD:dev
+
+          # A push made with GITHUB_TOKEN does not trigger other workflows, so start the
+          # release and dev->main PR workflows explicitly.
+          gh workflow run release.yml --ref dev \
+            || echo "::warning::Could not dispatch release.yml; run it manually"
+          gh workflow run open_pull_request.yml --ref dev \
+            || echo "::warning::Could not dispatch open_pull_request.yml"
+
+      - name: Comment on issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 "${RUNNER_TEMP}/ai_patch.py" comment-success
+
+  close-worked:
+    name: Close confirmed issue
+    needs: agent
+    if: success() && needs.agent.outputs.mode == 'close'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    env:
+      ISSUE_NUMBER: ${{ github.event.issue.number || github.event.inputs.issue_number }}
+    steps:
+      - name: Checkout dev
+        uses: actions/checkout@v7
+        with:
+          ref: dev
+          persist-credentials: false
+
+      - name: Close issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp .github/scripts/ai_patch.py "${RUNNER_TEMP}/ai_patch.py"
+          python3 "${RUNNER_TEMP}/ai_patch.py" close
+
+  notify-failure:
+    name: Report failure
+    needs: [agent, publish]
+    if: failure() && needs.agent.outputs.mode != 'skip' && needs.agent.outputs.mode != 'close'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    env:
+      ISSUE_NUMBER: ${{ github.event.issue.number || github.event.inputs.issue_number }}
+    steps:
+      - name: Checkout dev
+        uses: actions/checkout@v7
+        with:
+          ref: dev
+          persist-credentials: false
+
+      - name: Pin helper script
+        run: cp .github/scripts/ai_patch.py "${RUNNER_TEMP}/ai_patch.py"
+
+      - name: Download result
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ai-patch-result
+          path: ${{ runner.temp }}/ai-patch-result
+
+      - name: Restore diagnostics
+        run: |
+          for file in issue.json verify-status verify.log prepare-error.txt; do
+            if [ -f "${RUNNER_TEMP}/ai-patch-result/${file}" ]; then
+              cp "${RUNNER_TEMP}/ai-patch-result/${file}" "${RUNNER_TEMP}/${file}"
+            fi
+          done
+
+      - name: Comment failure
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 "${RUNNER_TEMP}/ai_patch.py" comment-failure
+
+  unlock:
+    name: Unlock issue
+    needs:
+      - lock
+      - agent
+      - publish
+      - close-worked
+      - notify-failure
+    if: always() && needs.lock.outputs.locked == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      ISSUE_NUMBER: ${{ github.event.issue.number || github.event.inputs.issue_number }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Unlock issue
+        run: |
+          set -euo pipefail
+          if [ -z "${ISSUE_NUMBER:-}" ]; then
+            echo "::warning::No issue number; cannot unlock"
+            exit 0
+          fi
+          if gh issue unlock "$ISSUE_NUMBER"; then
+            echo "Unlocked issue #${ISSUE_NUMBER}"
+          else
+            echo "::warning::Could not unlock issue #${ISSUE_NUMBER}"
+          fi

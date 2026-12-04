@@ -10,17 +10,16 @@ plugins {
     alias(libs.plugins.animalsniffer)
 }
 
-group = "app.template"
+group = "com.github.jarvismorphe"
 
 patches {
-    // TODO: Update this section with your project details.
     about {
-        name = "UserXYZ Patches"
-        description = "Patches for apps I like"
-        source = "git@github.com:UserXYZ/morphe-patches.git"
-        author = "Awesome dev"
+        name = "Jarvis Patches"
+        description = "Unofficial patches for Android apps, built for use with Morphe"
+        source = "https://github.com/jarvismorphe/jarvis-patches"
+        author = "jarvismorphe"
         contact = "na"
-        website = "na"
+        website = "https://github.com/jarvismorphe/jarvis-patches"
         license = "GPLv3"
     }
 }

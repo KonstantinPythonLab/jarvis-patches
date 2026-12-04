@@ -1,0 +1,99 @@
+name: Sync community requests
+
+# Mirrors the Morphe community request board into GitHub issues labelled `request-feed`.
+# An issue created here is inert: the AI patch workflow only starts its agent after a
+# maintainer comments `approve` (optionally `approve <url>`) on that issue.
+#
+# GitHub only runs scheduled workflows that exist on the default branch, which is `dev`.
+# A run can also be started with `workflow_dispatch` on `dev`.
+#
+# New requests come from the full board API; the RSS feed supplies update events (patch text,
+# last activity, link). A failed or malformed feed warns and falls back to the API, and a bad
+# API entry is skipped. Nothing is capped: every untracked request becomes an issue in one
+# run, so a first sync creates the whole backlog.
+#
+# The board reports `exists` once a patch for that app exists; the sync closes the matching
+# issue with a comment instead of leaving it open for someone to approve. Issues the agent
+# has locked mid-run are left alone until the run finishes.
+#
+# The sync also rewrites requests-ranking.md, the open requests highest votes first, and
+# commits it. .github/workflows/ai-patch-queue.yml reads that ranking and starts the AI
+# patch agent for the highest-voted request that has not run yet.
+
+on:
+  schedule:
+    # Hourly at :17 UTC (GitHub Actions cron is always UTC). The board gains requests through
+    # the day and the sync is idempotent, so a run that finds nothing new exits without
+    # touching an issue. This is also what wakes the AI patch queue every hour: it holds
+    # picks while DeepSeek bills peak rates and starts the next one after the peak ends.
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Print planned creates/updates without changing issues"
+        type: boolean
+        default: false
+      close_exists:
+        description: "Close tracked issues the board already lists as having a patch"
+        type: boolean
+        default: true
+
+permissions:
+  # The sync commits requests-ranking.md; GitHub does not start workflows for that push.
+  contents: write
+  issues: write
+
+concurrency:
+  group: requests-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync requests
+    runs-on: ubuntu-latest
+    # Uncapped: a cold sync can create the whole backlog, about 1.2s per issue.
+    timeout-minutes: 60
+    steps:
+      - name: Checkout dev
+        uses: actions/checkout@v7
+        with:
+          ref: dev
+          persist-credentials: false
+
+      - name: Mirror the request feed into issues
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          if [ "${{ inputs.close_exists }}" != "false" ]; then
+            args+=(--close-exists)
+          fi
+          python3 .github/scripts/requests_sync.py "${args[@]}"
+
+      - name: Commit the vote ranking
+        # A dry run changes nothing, so it must not commit either.
+        if: ${{ !inputs.dry_run }}
+        # A protected `dev` branch refuses the push. The queue then keeps running on the
+        # last committed ranking and skips apps the API already labels `ai-patch-ran`.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Stage first: that also catches a ranking file the commit does not track yet.
+          git add requests-ranking.md
+          if git diff --cached --quiet -- requests-ranking.md; then
+            echo "The ranking did not change."
+            exit 0
+          fi
+          # The checkout does not persist credentials, so point git at GH_TOKEN first.
+          gh auth setup-git
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: refresh the request vote ranking"
+          git push origin HEAD:dev
