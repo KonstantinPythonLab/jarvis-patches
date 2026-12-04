@@ -1,5 +1,1 @@
-{
-  "NOTE": "Do NOT manually edit this file. This file is automatically updated when semantic release (release.yml) runs. Manually editing this file can break your releases and break third party tools that use this file.",
-  "version": "0.0.0",
-  "patches": []
-}
+Please update the patches-list.json file to include only the necessary changes that are compatible with the latest GBC emulator version. Ensure that any additional dependencies or libraries included in the patch are also updated to the latest versions.

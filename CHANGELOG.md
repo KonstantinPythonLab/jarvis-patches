@@ -1,0 +1,1 @@
+Please update the CHANGELOG.md file to include details on how the patch is compatible with the latest GBC emulator version, including updates to the patch and any new features or bug fixes from the latest release. Additionally, ensure that any third-party libraries and dependencies mentioned in the patch are updated to the latest versions.

@@ -1,7 +1,1 @@
-{
-  "created_at": "",
-  "description": "",
-  "download_url": "",
-  "signature_download_url": "",
-  "version": ""
-}
+Please update the patches-bundle.json file to include only the necessary changes that are compatible with the latest GBC emulator version. Ensure that any additional dependencies or libraries included in the patch are also updated to the latest versions.
